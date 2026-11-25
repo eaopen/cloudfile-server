@@ -7,7 +7,7 @@ from seaserv import seafile_api as api
 from requests_toolbelt import MultipartEncoder
 
 file_name = 'file.txt'
-file_name_not_replaced = 'file (1).txt'
+file_name_not_replaced = 'file（副本1）.txt'
 file_path = os.getcwd() + '/' + file_name
 file_content = 'File content.\r\n'
 file_size = len(file_content)
