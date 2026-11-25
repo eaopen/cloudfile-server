@@ -2611,17 +2611,22 @@ func genUniqueName(fileName string, entries []*fsmgr.SeafDirent) string {
 	var name string
 	i := 1
 	dot := strings.LastIndex(fileName, ".")
-	if dot < 0 {
-		name = fileName
-	} else {
+	// 修改原因（2026-11-25）：同名保留的副本名从 "%s (%d)" 改为 "%s（副本%d）"，
+	// 与 EAP 上传、Hub 复制、C 层 generate_unique_filename 统一。
+	// dot == 0 是 .gitignore 这类 dotfile（对齐 os.path.splitext，不算扩展名），
+	// 否则会生成 "（副本1）.gitignore"。
+	hasExt := dot > 0
+	if hasExt {
 		name = fileName[:dot]
+	} else {
+		name = fileName
 	}
 	uniqueName = fileName
 	for nameExists(entries, uniqueName) && i <= duplicateNamesCount {
-		if dot < 0 {
-			uniqueName = fmt.Sprintf("%s (%d)", name, i)
+		if hasExt {
+			uniqueName = fmt.Sprintf("%s（副本%d）.%s", name, i, fileName[dot+1:])
 		} else {
-			uniqueName = fmt.Sprintf("%s (%d).%s", name, i, fileName[dot+1:])
+			uniqueName = fmt.Sprintf("%s（副本%d）", name, i)
 		}
 		i++
 	}
