@@ -172,17 +172,10 @@ generate_unique_filename (const char *file, GList *entries)
     split_filename (unique_name, &name, &ext);
     while (filename_exists (entries, unique_name) && i <= DUPLICATE_NAMES_COUNT) {
         g_free (unique_name);
-        /* 修改原因（2026-11-25）：同名自动改名从 "name (1).ext" 改为 "name（副本1）.ext"，
-         * 与 EAP/Hub 的副本命名口径统一（见 cloudfile-hub #get_no_duplicate_obj_name）。
-         * 不改 replace 分支：只有不覆盖（保留原文件）时才走到这里。 */
-        if (ext && name[0] != '\0')
-            unique_name = g_strdup_printf ("%s（副本%d）.%s", name, i, ext);
-        else if (ext)
-            /* dotfile：split_filename 把 ".gitignore" 拆成 name="" / ext="gitignore"，
-             * 套模板会得到 "（副本1）.gitignore"；副本后缀必须接在完整文件名之后。 */
-            unique_name = g_strdup_printf ("%s（副本%d）", file, i);
+        if (ext)
+            unique_name = g_strdup_printf ("%s (%d).%s", name, i, ext);
         else
-            unique_name = g_strdup_printf ("%s（副本%d）", name, i);
+            unique_name = g_strdup_printf ("%s (%d)", name, i);
         i++;
     }
 

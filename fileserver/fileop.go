@@ -47,6 +47,11 @@ const (
 	blockMapCacheExpiretime   int64 = 3600 * 24
 	fileopCleaningIntervalSec       = 3600
 	duplicateNamesCount             = 1000
+
+	// dupStyleCopy 是 upload-api 的 dup_style 取值，选中后同名保留改用
+	// "xxx（副本1）.ext"。缺省（空串）保持历史行为 "xxx (1).ext"，
+	// 供未声明该参数的调用方（原生前端、客户端脚本）继续使用。
+	dupStyleCopy = "cn"
 )
 
 var (
@@ -1263,6 +1268,9 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 	repoID := fsm.repoID
 	user := fsm.user
 
+	// dup_style=cn 时同名保留用「（副本N）」；缺省保持历史「 (N)」。
+	dupStyle := r.FormValue("dup_style")
+
 	replaceStr := r.FormValue("replace")
 	var replaceExisted bool
 	if replaceStr != "" {
@@ -1403,7 +1411,7 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 	}
 
 	if err := postMultiFiles(rsp, r, repoID, newParentDir, user, fsm,
-		replaceExisted, lastModify, isAjax); err != nil {
+		replaceExisted, lastModify, isAjax, dupStyle); err != nil {
 		return err
 	}
 
@@ -1590,7 +1598,7 @@ func mkdirWithParents(repoID, parentDir, newDirPath, user string) error {
 	dent := fsmgr.NewDirent(dirID, filepath.Base(absPath), uint32(mode), mtime, "", 0)
 
 	var names []string
-	rootID, _ = doPostMultiFiles(repo, newRootID, filepath.Dir(absPath), []*fsmgr.SeafDirent{dent}, user, false, &names)
+	rootID, _ = doPostMultiFiles(repo, newRootID, filepath.Dir(absPath), []*fsmgr.SeafDirent{dent}, user, false, &names, "")
 	if rootID == "" {
 		cfFileOpAborted(cfFop)
 		err := fmt.Errorf("failed to put dir")
@@ -1846,7 +1854,7 @@ func checkFileSizeByContentLength(r *http.Request, contentLen int64) *appError {
 	return nil
 }
 
-func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user string, fsm *recvData, replace bool, lastModify int64, isAjax bool) *appError {
+func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user string, fsm *recvData, replace bool, lastModify int64, isAjax bool, dupStyle string) *appError {
 
 	fileNames := fsm.fileNames
 	files := fsm.files
@@ -1933,7 +1941,7 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 		}
 	}
 
-	retStr, err := postFilesAndGenCommit(fileNames, repo.ID, user, canonPath, replace, ids, sizes, lastModify, gcID)
+	retStr, err := postFilesAndGenCommit(fileNames, repo.ID, user, canonPath, replace, ids, sizes, lastModify, gcID, dupStyle)
 	if err != nil {
 		cfFileOpAborted(&cfFileOp{
 			Op:     cfOpCreateFile,
@@ -1995,7 +2003,7 @@ func checkFilesWithSameName(repo *repomgr.Repo, canonPath string, fileNames []st
 	}
 
 	for _, name := range fileNames {
-		uniqueName := genUniqueName(name, dir.Entries)
+		uniqueName := genUniqueName(name, dir.Entries, "")
 		if uniqueName == "" {
 			return true
 		}
@@ -2004,7 +2012,7 @@ func checkFilesWithSameName(repo *repomgr.Repo, canonPath string, fileNames []st
 	return false
 }
 
-func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath string, replace bool, ids []string, sizes []int64, lastModify int64, lastGCID string) (string, error) {
+func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath string, replace bool, ids []string, sizes []int64, lastModify int64, lastGCID string, dupStyle string) (string, error) {
 	handleConncurrentUpdate := true
 	if !replace {
 		handleConncurrentUpdate = false
@@ -2038,7 +2046,7 @@ func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath st
 	}
 
 retry:
-	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, dents, user, replace, &names)
+	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, dents, user, replace, &names, dupStyle)
 	if err != nil {
 		err := fmt.Errorf("failed to post files to %s in repo %s", canonPath, repo.ID)
 		return "", err
@@ -2482,12 +2490,12 @@ func notifRepoUpdate(repoID string, commitID string) error {
 	return nil
 }
 
-func doPostMultiFiles(repo *repomgr.Repo, rootID, parentDir string, dents []*fsmgr.SeafDirent, user string, replace bool, names *[]string) (string, error) {
+func doPostMultiFiles(repo *repomgr.Repo, rootID, parentDir string, dents []*fsmgr.SeafDirent, user string, replace bool, names *[]string, dupStyle string) (string, error) {
 	if parentDir[0] == '/' {
 		parentDir = parentDir[1:]
 	}
 
-	id, err := postMultiFilesRecursive(repo, rootID, parentDir, user, dents, replace, names)
+	id, err := postMultiFilesRecursive(repo, rootID, parentDir, user, dents, replace, names, dupStyle)
 	if err != nil {
 		err := fmt.Errorf("failed to post multi files: %v", err)
 		return "", err
@@ -2496,7 +2504,7 @@ func doPostMultiFiles(repo *repomgr.Repo, rootID, parentDir string, dents []*fsm
 	return id, nil
 }
 
-func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, dents []*fsmgr.SeafDirent, replace bool, names *[]string) (string, error) {
+func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, dents []*fsmgr.SeafDirent, replace bool, names *[]string, dupStyle string) (string, error) {
 	olddir, err := fsmgr.GetSeafdir(repo.StoreID, dirID)
 	if err != nil {
 		err := fmt.Errorf("failed to get dir")
@@ -2506,7 +2514,7 @@ func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, den
 	var ret string
 
 	if toPath == "" {
-		err := addNewEntries(repo, user, &olddir.Entries, dents, replace, names)
+		err := addNewEntries(repo, user, &olddir.Entries, dents, replace, names, dupStyle)
 		if err != nil {
 			err := fmt.Errorf("failed to add new entries: %v", err)
 			return "", err
@@ -2538,7 +2546,7 @@ func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, den
 			continue
 		}
 
-		id, err := postMultiFilesRecursive(repo, dent.ID, remain, user, dents, replace, names)
+		id, err := postMultiFilesRecursive(repo, dent.ID, remain, user, dents, replace, names, dupStyle)
 		if err != nil {
 			err := fmt.Errorf("failed to post dirent %s: %v", dent.Name, err)
 			return "", err
@@ -2572,7 +2580,7 @@ func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, den
 	return ret, nil
 }
 
-func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDirent, newDents []*fsmgr.SeafDirent, replaceExisted bool, names *[]string) error {
+func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDirent, newDents []*fsmgr.SeafDirent, replaceExisted bool, names *[]string, dupStyle string) error {
 	for _, dent := range newDents {
 		var replace bool
 		var uniqueName string
@@ -2589,7 +2597,7 @@ func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDiren
 		if replace {
 			uniqueName = dent.Name
 		} else {
-			uniqueName = genUniqueName(dent.Name, *oldDents)
+			uniqueName = genUniqueName(dent.Name, *oldDents, dupStyle)
 		}
 		if uniqueName != "" {
 			newDent := fsmgr.NewDirent(dent.ID, uniqueName, dent.Mode, dent.Mtime, user, dent.Size)
@@ -2606,27 +2614,33 @@ func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDiren
 	return nil
 }
 
-func genUniqueName(fileName string, entries []*fsmgr.SeafDirent) string {
+// dupStyle 控制同名保留时的命名风格：
+//
+//	""   历史行为，"xxx (1).ext"（未指定参数的所有调用方）
+//	"cn" 副本风格，"xxx（副本1）.ext"（EAP 选「共存」时显式要求）
+//
+// 两套分支的基名计算刻意不同：历史分支在 dot == 0（.gitignore）时得到空基名，
+// 输出 " (1).gitignore"，这是既有行为，不能因为加参数而改变。
+func genUniqueName(fileName string, entries []*fsmgr.SeafDirent, dupStyle string) string {
 	var uniqueName string
-	var name string
 	i := 1
 	dot := strings.LastIndex(fileName, ".")
-	// 修改原因（2026-11-25）：同名保留的副本名从 "%s (%d)" 改为 "%s（副本%d）"，
-	// 与 EAP 上传、Hub 复制、C 层 generate_unique_filename 统一。
-	// dot == 0 是 .gitignore 这类 dotfile（对齐 os.path.splitext，不算扩展名），
-	// 否则会生成 "（副本1）.gitignore"。
-	hasExt := dot > 0
-	if hasExt {
-		name = fileName[:dot]
-	} else {
-		name = fileName
+	base := fileName
+	if dot >= 0 {
+		base = fileName[:dot]
 	}
 	uniqueName = fileName
 	for nameExists(entries, uniqueName) && i <= duplicateNamesCount {
-		if hasExt {
-			uniqueName = fmt.Sprintf("%s（副本%d）.%s", name, i, fileName[dot+1:])
+		if dupStyle == dupStyleCopy {
+			if dot > 0 {
+				uniqueName = fmt.Sprintf("%s（副本%d）.%s", fileName[:dot], i, fileName[dot+1:])
+			} else {
+				uniqueName = fmt.Sprintf("%s（副本%d）", fileName, i)
+			}
+		} else if dot < 0 {
+			uniqueName = fmt.Sprintf("%s (%d)", base, i)
 		} else {
-			uniqueName = fmt.Sprintf("%s（副本%d）", name, i)
+			uniqueName = fmt.Sprintf("%s (%d).%s", base, i, fileName[dot+1:])
 		}
 		i++
 	}
@@ -3637,7 +3651,7 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 	newDent := fsmgr.NewDirent(fileID, fileName, uint32(mode), mtime, user, size)
 
 	var names []string
-	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, true, &names)
+	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, true, &names, "")
 	if err != nil {
 		cfFileOpAborted(cfFop)
 		err := fmt.Errorf("failed to put file %s to %s in repo %s: %v", fileName, canonPath, repo.ID, err)
@@ -3920,7 +3934,7 @@ func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fi
 	mode := (syscall.S_IFREG | 0644)
 	newDent := fsmgr.NewDirent(fileID, fileName, uint32(mode), mtime, user, fileSize)
 	var names []string
-	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, replace, &names)
+	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, replace, &names, "")
 	if err != nil {
 		cfFileOpAborted(cfFop)
 		err := fmt.Errorf("failed to post file %s to %s in repo %s: %v", fileName, canonPath, repo.ID, err)
