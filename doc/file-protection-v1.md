@@ -1,6 +1,6 @@
 # CloudFile 文件定版保护 V1：部署与验收合同
 
-状态：开发分支；尚未在 C/Go/Hub 及真实 MariaDB 上通过端到端验收，禁止单仓独立合并或直接部署。
+状态：开发分支。C/Go/Hub 与 MariaDB 的本地隔离验收已覆盖目录和既有共享视图。真实 Etech SSO、匿名外链和目标环境部署需独立验收。
 技术基线：Seafile CE14 + CloudFile V2，不依赖 Pro。
 
 ## 功能语义
@@ -66,6 +66,14 @@ Server/Hub/Docker 组合 -> 启动 -> 验收。
 修改请求必须携带 repo_id、path、expected_file_id（小写40位原生文件 ID）。
 Hub 通过权限校验、文件存在及版本 HEAD CAS，持有 native Branch(master) 锁，原子写入保护表和已有 cf_audit_event。
 列表状态通过批量读取投影，不向原生 CE 标签写入 SYS_FILE_PROTECTED；普通标签复制不能传播不可变状态。
+
+## 目录定版与 V2 接口
+
+同一库使用同一张保护表。主键仍为资料库和规范路径哈希，`entry_type` 为 `file` 或 `dir`，物理列 `file_id` 保存定版时的文件或目录对象 ID。每个显式定版对象占一行。目录及子树冻结，祖先可以创建兄弟项，影响定版路径的改名、移动和删除会被拒绝。解除目录定版后，子树内原有独立记录继续生效。资料库根沿用库级管理，虚拟库只查询有效状态，显式定版在源库进行。
+
+Hub 的 `/api/v2.1/cloudfile/protection/v2/` 复用 `status/`、`protect/`、`unprotect/`。三者均要求 `repo_id` 和 `entry_type`。状态查询传 `path`，批量查询传同类型的 `paths`（最多 200 项），变更另传确认时的 `expected_object_id`。回执区分 `direct`、`inherited` 和有效状态 `protected`，`object_id` 用于版本确认。存在定版祖先时，子项不能单独改变定版状态。旧 V1 文件请求沿用原字段；解除继承保护返回 409。
+
+**升级顺序**：在受控停写窗口内，已有库执行一次 `scripts/sql/mysql/migrate-directory-protection.sql`，新装使用更新后的建表 DDL。更新全部 C/Go 写入节点和 Docker Schema 校验，再开放新版 Hub、EAP 和 Web。旧 Go 能力检查严格校验列集合，不能将加列与升级写入节点分开上线。存在目录记录时，恢复旧写入程序会失去继承保护。库级 protection 开关、分享令牌、ACL 均沿用既有配置。
 
 ## 缺陷记录
 

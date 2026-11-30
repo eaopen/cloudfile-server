@@ -53,6 +53,7 @@ func cfProtectionSchemaReady(ctx context.Context) error {
 	want := map[string]cfGuardColumn{
 		"repo_id": {"char", 36, "NO", false}, "path_hash": {"binary", 32, "NO", false},
 		"path": {"varchar", 4096, "NO", false}, "file_id": {"char", 40, "NO", false},
+		"entry_type":   {"varchar", 4, "NO", false},
 		"protected_by": {"varchar", 255, "NO", false}, "protected_at": {"datetime", 0, "NO", false},
 	}
 	for rows.Next() {
