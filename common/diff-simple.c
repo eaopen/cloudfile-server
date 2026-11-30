@@ -258,6 +258,7 @@ diff_trees (int n, const char *roots[], DiffOptions *opt)
 }
 
 typedef struct DiffData {
+    gboolean include_directories;
     GList **results;
     gboolean fold_dir_diff;
 } DiffData;
@@ -305,6 +306,10 @@ twoway_diff_dirs (int n, const char *basedir, SeafDirent *dirs[], void *vdata,
     SeafDirent *tree1 = dirs[0];
     SeafDirent *tree2 = dirs[1];
 
+    if (tree1 && tree2 && data->include_directories) {
+        de = diff_entry_new_from_dirent (DIFF_TYPE_COMMITS, DIFF_STATUS_DIR_MODIFIED, tree2, basedir);
+        *results = g_list_prepend (*results, de);
+    }
     if (!tree1) {
         if (strcmp (tree2->id, EMPTY_SHA1) == 0 || data->fold_dir_diff) {
             de = diff_entry_new_from_dirent (DIFF_TYPE_COMMITS, DIFF_STATUS_DIR_ADDED,
@@ -382,11 +387,20 @@ diff_commit_roots (const char *store_id, int version,
                    const char *root1, const char *root2, GList **results,
                    gboolean fold_dir_diff)
 {
+    return diff_commit_roots_for_protection(store_id, version, root1, root2, results, fold_dir_diff, FALSE);
+}
+
+int
+diff_commit_roots_for_protection (const char *store_id, int version,
+                                  const char *root1, const char *root2, GList **results,
+                                  gboolean fold_dir_diff, gboolean include_directories)
+{
     DiffOptions opt;
     const char *roots[2];
 
     DiffData data;
     memset (&data, 0, sizeof(data));
+    data.include_directories = include_directories;
     data.results = results;
     data.fold_dir_diff = fold_dir_diff;
 

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"path"
 	"strings"
 
 	"github.com/haiwen/seafile-server/fileserver/commitmgr"
@@ -15,6 +16,7 @@ import (
 type cfVirtualProtection struct {
 	repo, origin, prefix string
 	enabled              bool
+	directories          []string
 	paths                []string
 	candidate            map[string]string
 }
@@ -24,7 +26,7 @@ type cfProtectionReader interface {
 }
 
 func cfVirtualProtectedRows(ctx context.Context, db cfProtectionReader, origin, path string, locked bool) (map[string]string, error) {
-	query := "SELECT path,file_id FROM cf_file_protection WHERE repo_id=? AND (path=? OR path LIKE ? ESCAPE '!') LIMIT 8193"
+	query := "SELECT path,CONCAT(entry_type,file_id) FROM cf_file_protection WHERE repo_id=? AND (path=? OR path LIKE ? ESCAPE '!') LIMIT 8193"
 	if locked {
 		query += " FOR UPDATE"
 	}
@@ -76,8 +78,11 @@ func cfPrepareVirtualProtection(ctx context.Context, repo, oldID, newID string) 
 		return nil, errCFProtectionUnavailable
 	}
 	var changes []*diff.DiffEntry
-	if diff.DiffCommits(old, next, &changes, false) != nil || len(changes) > 8192 {
+	if diff.DiffProtectedCommits(old, next, &changes) != nil || len(changes) > 8192 {
 		return nil, errCFProtectionUnavailable
+	}
+	if old.RootID != next.RootID {
+		v.directories = append(v.directories, v.prefix)
 	}
 	seen := make(map[string]bool)
 	for _, change := range changes {
@@ -86,6 +91,10 @@ func cfPrepareVirtualProtection(ctx context.Context, repo, oldID, newID string) 
 				continue
 			}
 			p := v.prefix + "/" + strings.TrimPrefix(name, "/")
+			if change.Status == diff.DiffStatusDirModified {
+				v.directories = append(v.directories, p)
+				continue
+			}
 			if seen[p] {
 				continue
 			}
@@ -104,7 +113,14 @@ func cfPrepareVirtualProtection(ctx context.Context, repo, oldID, newID string) 
 				}
 				id, mode, err := fsmgr.GetObjIDByPath(v.origin, next.RootID, strings.TrimPrefix(path, v.prefix))
 				// Missing/invalid objects cannot prove preservation of the original.
-				if err != nil || !fsmgr.IsRegular(mode) {
+				switch {
+				case err != nil:
+					id = ""
+				case fsmgr.IsRegular(mode):
+					id = "file" + id
+				case fsmgr.IsDir(mode):
+					id = "dir" + id
+				default:
 					id = ""
 				}
 				v.candidate[path] = id
@@ -137,8 +153,17 @@ func (v *cfVirtualProtection) check(ctx context.Context, tx *sql.Tx) error {
 	if err != nil || features.protection != v.enabled {
 		return errCFProtectionUnavailable
 	}
-	for _, path := range v.paths {
-		rows, err := cfVirtualProtectedRows(ctx, tx, v.origin, path, true)
+	checked := make(map[string]bool)
+	for _, dir := range v.directories {
+		if err := cfProtectedDirectories(ctx, tx, v.origin, dir, checked); err != nil {
+			return err
+		}
+	}
+	for _, changed := range v.paths {
+		if err := cfProtectedDirectories(ctx, tx, v.origin, path.Dir(changed), checked); err != nil {
+			return err
+		}
+		rows, err := cfVirtualProtectedRows(ctx, tx, v.origin, changed, true)
 		if err != nil {
 			return err
 		}

@@ -18,6 +18,9 @@ import (
 var errCFEditGuard = errors.New("CF-EDIT: native write touches a checked-out file or edit state is unavailable")
 
 func cfV2EditTouchesPath(entry *diff.DiffEntry, guardPath string) bool {
+	if entry.Status == diff.DiffStatusDirModified {
+		return false
+	}
 	for _, value := range []string{entry.Name, entry.NewName} {
 		if value == "" {
 			continue
