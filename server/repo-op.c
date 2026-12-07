@@ -510,7 +510,7 @@ gen_new_commit_guarded (const char *repo_id,
                 gboolean handle_concurrent_update,
                 gboolean check_gc,
                 const char *last_gc_id,
-                GError **error)
+                GError **error, const SeafDirectoryMove *move)
 {
 #define MAX_RETRY_COUNT 10
 
@@ -631,9 +631,9 @@ retry:
     if (check_gc)
         gc_conflict = FALSE;
 
-    int published = seaf_branch_manager_test_and_update_branch (seaf->branch_mgr,
+    int published = seaf_branch_manager_publish_move (seaf->branch_mgr,
             repo->head, current_head->commit_id, check_gc, last_gc_id,
-            repo->store_id, &gc_conflict);
+            repo->store_id, &gc_conflict, move);
     if (published < 0)
     {
         /* 修改原因（2026-11-17）：文件定版是永久拒绝，用户需要知道"原件被锁定"，
@@ -715,7 +715,7 @@ gen_new_commit (const char *repo_id, SeafCommit *base, const char *new_root,
                 const char *last_gc_id, GError **error)
 {
     return gen_new_commit_guarded (repo_id, base, new_root, user, desc, new_commit_id,
-                                   handle_concurrent_update, check_gc, last_gc_id, error);
+                                   handle_concurrent_update, check_gc, last_gc_id, error, NULL);
 }
 
 static void
@@ -3504,6 +3504,8 @@ move_file_same_repo (const char *repo_id,
     SeafCommit *head_commit = NULL;
     char *root_id_after_put = NULL, *root_id = NULL;
     char buf[SEAF_PATH_MAX];
+    g_autofree char *source = NULL;
+    g_autofree char *target = NULL;
     int ret = 0, i = 0;
     char *gc_id = NULL;
 
@@ -3525,12 +3527,32 @@ move_file_same_repo (const char *repo_id,
     root_id_after_put = post_multi_files_recursive (repo, head_commit->root_id, dst_path, dent_list, user,
                                                     replace, &name_list);
     g_list_free (dent_list);
+    gboolean directory_move = !repo->virtual_info && file_num == 1 &&
+                              S_ISDIR(src_dents[0]->mode);
+    if (root_id_after_put && directory_move && name_list && !name_list->next) {
+        source = g_build_filename("/", src_path, src_dents[0]->name, NULL);
+        target = g_build_filename("/", dst_path, (const char *)name_list->data, NULL);
+    }
     g_list_free_full (name_list, (GDestroyNotify)g_free);
 
-    if (!root_id_after_put) {
+    if (!root_id_after_put || (directory_move && !target)) {
         g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "move file failed");
         ret = -1;
         goto out;
+    }
+    if (directory_move && replace) {
+        GError *lookup_error = NULL;
+        SeafDirent *existing = seaf_fs_manager_get_dirent_by_path(seaf->fs_mgr, repo->store_id,
+                                  repo->version, head_commit->root_id, target, &lookup_error);
+        if (lookup_error) {
+            g_propagate_error(error, lookup_error);
+            ret = -1;
+            goto out;
+        }
+        if (existing) {
+            directory_move = FALSE; /* An overwrite also removes the previous target. */
+            seaf_dirent_free(existing);
+        }
     }
     root_id = do_del_file (repo, root_id_after_put, src_path, src_filenames,
                            NULL, NULL, NULL);
@@ -3551,8 +3573,9 @@ move_file_same_repo (const char *repo_id,
         snprintf(buf, SEAF_PATH_MAX, "Moved \"%s\"", src_dents[0]->name);
     }
 
-    if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, new_commit_id, TRUE, TRUE, gc_id, error) < 0)
+    SeafDirectoryMove move = {.source = source, .target = target};
+    if (gen_new_commit_guarded (repo_id, head_commit, root_id, user, buf, new_commit_id,
+                                TRUE, TRUE, gc_id, error, directory_move ? &move : NULL) < 0)
         ret = -1;
     
 out:
@@ -4606,6 +4629,8 @@ seaf_repo_manager_rename_file (SeafRepoManager *mgr,
     char *canon_path = NULL;
     char buf[SEAF_PATH_MAX];
     int mode = 0;
+    g_autofree char *source = NULL;
+    g_autofree char *target = NULL;
     int ret = 0;
     char *gc_id = NULL;
     gboolean cf_prepared = FALSE;
@@ -4664,8 +4689,17 @@ seaf_repo_manager_rename_file (SeafRepoManager *mgr,
         snprintf(buf, SEAF_PATH_MAX, "Renamed \"%s\"", oldname);
     }
 
-    if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, cf_commit_id, TRUE, TRUE, gc_id, error) < 0) {
+    gboolean directory_move = !repo->virtual_info && S_ISDIR(mode);
+    if (directory_move) {
+        source = g_build_filename("/", canon_path, oldname, NULL);
+        target = g_build_filename("/", canon_path, newname, NULL);
+    }
+    SeafDirectoryMove move = {
+        .source = source, .target = target,
+        .rename_root = root_id, .base_commit = head_commit->commit_id
+    };
+    if (gen_new_commit_guarded (repo_id, head_commit, root_id, user, buf, cf_commit_id,
+                                TRUE, TRUE, gc_id, error, directory_move ? &move : NULL) < 0) {
         ret = -1;
         goto out;
     }

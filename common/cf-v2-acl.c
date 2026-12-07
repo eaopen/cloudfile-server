@@ -431,6 +431,38 @@ scoped_status_supported (DiffEntry *de)
     }
 }
 
+/* Hub bounds each native request independently of the commit-wide budget. */
+#define ACL_CHECK_BATCH_SIZE 4096
+
+static guint
+preflight_max_checks (void)
+{
+    const char *value = g_getenv ("CLOUDFILE_ACL_PREFLIGHT_MAX_CHECKS");
+    if (!value)
+        return 40960;
+    if (!*value || strspn (value, "0123456789") != strlen (value))
+        return 0;
+    guint64 limit = g_ascii_strtoull (value, NULL, 10);
+    return limit <= G_MAXUINT ? (guint)limit : 0;
+}
+
+static int
+append_write_check (struct _SeafileSession *session, json_t *request,
+                    json_t *checks, const char *name, const char *kind)
+{
+    char *path = g_strconcat ("/", name, NULL);
+    int rc = -1;
+    if (canonical (path))
+        rc = json_array_append_new (checks, json_pack ("{s:s,s:s,s:s}",
+                                    "path", path, "kind", kind, "action", "write"));
+    g_free (path);
+    if (rc < 0 || json_array_size (checks) < ACL_CHECK_BATCH_SIZE)
+        return rc;
+    if (authorize_change (session, request) < 0)
+        return -1;
+    return json_array_clear (checks);
+}
+
 int
 cf_v2_acl_preflight_scoped (struct _SeafileSession *session,
                             const char *repo_id, const char *old_id,
@@ -467,54 +499,35 @@ cf_v2_acl_preflight_scoped (struct _SeafileSession *session,
                            &changes, FALSE) < 0)
         goto done;
 
+    guint remaining = preflight_max_checks ();
+    if (!changes || !remaining ||
+        json_object_set_new (request, "repo_id", json_string (repo_id)) ||
+        json_object_set_new (request, "username", json_string (actor)) ||
+        json_object_set (request, "checks", checks))
+        goto done;
+
     for (GList *p = changes; p; p = p->next) {
         DiffEntry *delta = p->data;
-        if (json_array_size (checks) >= 4096 ||
-            !scoped_status_supported (delta))
+        if (!scoped_status_supported (delta))
             goto done;
-
         const char *kind = scoped_entry_is_dir (delta) ? "dir" : "file";
         const char *target = delta->name;
-
-        /* Rename writes the new entry; the source is checked separately
-         * below because removing the old name mutates its parent too. */
         if ((delta->status == DIFF_STATUS_RENAMED ||
              delta->status == DIFF_STATUS_DIR_RENAMED) &&
             delta->new_name && *delta->new_name)
             target = delta->new_name;
 
-        char *path = g_strconcat ("/", target, NULL);
-        if (!canonical (path)) { g_free (path); goto done; }
-        json_array_append_new (checks,
-                               json_pack ("{s:s,s:s,s:s}",
-                                          "path", path,
-                                          "kind", kind,
-                                          "action", "write"));
-        g_free (path);
-
-        if ((delta->status == DIFF_STATUS_RENAMED ||
-             delta->status == DIFF_STATUS_DIR_RENAMED) &&
-            delta->new_name && *delta->new_name &&
-            strcmp (delta->name, delta->new_name) != 0) {
-            char *src = g_strconcat ("/", delta->name, NULL);
-            if (!canonical (src)) { g_free (src); goto done; }
-            json_array_append_new (checks,
-                                   json_pack ("{s:s,s:s,s:s}",
-                                              "path", src,
-                                              "kind", kind,
-                                              "action", "write"));
-            g_free (src);
-        }
+        gboolean moved = strcmp (target, delta->name) != 0;
+        guint required = moved ? 2 : 1;
+        if (remaining < required)
+            goto done;
+        remaining -= required;
+        if (append_write_check (session, request, checks, target, kind) < 0 ||
+            (moved && append_write_check (session, request, checks, delta->name, kind) < 0))
+            goto done;
     }
 
-    if (!json_array_size (checks)) goto done;
-
-    json_object_set_new (request, "repo_id", json_string (repo_id));
-    json_object_set_new (request, "username", json_string (actor));
-    json_object_set_new (request, "checks", checks);
-    checks = NULL;  /* ownership moved into request */
-
-    result = authorize_change (session, request);
+    result = json_array_size (checks) ? authorize_change (session, request) : 0;
 
 done:
     if (request) json_decref (request);
@@ -524,4 +537,85 @@ done:
     if (next) seaf_commit_unref (next);
     seaf_repo_unref (repo);
     return result;
+}
+
+/* Verify the operation against both actual heads, including after a merge retry.
+ * Folded adds/deletes pair as DIR_RENAMED only for identical directory IDs. */
+gboolean
+cf_v2_acl_verify_move(struct _SeafileSession *session, const char *repo_id,
+                      const char *old_id, const char *new_id,
+                      const char *source, const char *target,
+                      const char *base_commit, const char *rename_root)
+{
+    if (!canonical(source) || !canonical(target) ||
+        !strcmp(source, "/") || !strcmp(target, "/") || !strcmp(source, target))
+        return FALSE;
+    SeafRepo *repo = seaf_repo_manager_get_repo(session->repo_mgr, repo_id);
+    if (!repo) return FALSE;
+    SeafCommit *old = seaf_commit_manager_get_commit(session->commit_mgr, repo_id, repo->version, old_id);
+    SeafCommit *next = seaf_commit_manager_get_commit(session->commit_mgr, repo_id, repo->version, new_id);
+    GList *changes = NULL;
+    gboolean verified = FALSE;
+    /* Local rename reconstructed only the parent entry. A concurrent merge
+     * changes the commit pair and must prove its actual delta below. */
+    if (!repo->virtual_info && old && next && base_commit && rename_root &&
+        !g_strcmp0(old_id, base_commit) && !g_strcmp0(next->parent_id, base_commit) &&
+        !next->second_parent_id && !strcmp(next->root_id, rename_root)) {
+        verified = TRUE;
+    } else if (!repo->virtual_info && old && next &&
+        diff_commit_roots(repo->store_id, repo->version, old->root_id, next->root_id,
+                          &changes, TRUE) == 0 && changes && !changes->next) {
+        DiffEntry *delta = changes->data;
+        verified = delta->status == DIFF_STATUS_DIR_RENAMED &&
+                   !g_strcmp0(delta->name, source + 1) &&
+                   !g_strcmp0(delta->new_name, target + 1);
+    }
+    g_list_free_full(changes, (GDestroyNotify)diff_entry_free);
+    if (old) seaf_commit_unref(old);
+    if (next) seaf_commit_unref(next);
+    seaf_repo_unref(repo);
+    return verified;
+}
+
+int
+cf_v2_acl_authorize_move(struct _SeafileSession *session, const char *repo_id,
+                         const char *actor, const char *source, const char *target)
+{
+    if (!actor || !*actor) return -1;
+    json_t *request = json_pack("{s:s,s:s,s:s,s:s}", "repo_id", repo_id,
+                                "username", actor, "move_source", source, "move_target", target);
+    if (!request) return -1;
+    char *payload = json_dumps(request, JSON_COMPACT);
+    GString *body = g_string_new(NULL);
+    int result = -1;
+    if (payload && cf_v2_acl_check_json(session, payload, body) == 200) {
+        json_t *reply = json_loadb(body->str, body->len, JSON_REJECT_DUPLICATES, NULL);
+        if (reply && !g_strcmp0(json_string_value(json_object_get(reply, "contract")), "cf-acl-move-v1")) {
+            json_t *allowed = json_object_get(reply, "allowed");
+            json_t *full = json_object_get(reply, "check_paths");
+            if (json_is_true(allowed) && json_is_false(full)) result = 0;
+            if (json_is_false(allowed) && json_is_true(full)) result = 1;
+        }
+        if (reply) json_decref(reply);
+    }
+    g_string_free(body, TRUE);
+    free(payload);
+    json_decref(request);
+    return result;
+}
+
+int
+cf_v2_acl_relocate(SeafDBTrans *trans, const char *repo_id,
+                   const char *source, const char *target)
+{
+    /* Branch and the exact row proof are locked. Byte-prefix comparisons keep
+     * SQL wildcards and case differences literal. Compute the hash before
+     * assigning path (MySQL evaluates single-table assignments left to right). */
+    return seaf_db_trans_query(trans,
+        "UPDATE cf_dir_acl SET path_hash=UNHEX(SHA2(CONCAT(?,SUBSTRING(path,CHAR_LENGTH(?)+1)),256)),"
+        " revision=UUID(), path=CONCAT(?,SUBSTRING(path,CHAR_LENGTH(?)+1))"
+        " WHERE repo_id=? AND (BINARY path=BINARY ? OR "
+        " LEFT(BINARY path,OCTET_LENGTH(?)+1)=BINARY CONCAT(?,'/'))",
+        8, "string", target, "string", source, "string", target, "string", source,
+        "string", repo_id, "string", source, "string", source, "string", source);
 }

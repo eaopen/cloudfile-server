@@ -278,3 +278,11 @@ func diffTestDirCB(ctx context.Context, baseDir string, dirs []*fsmgr.SeafDirent
 
 	return nil
 }
+
+func TestProtectionDirectoryChangeSurvivesRenameResolution(t *testing.T) {
+	changed := &DiffEntry{Status: DiffStatusDirModified, Name: "design/published"}
+	changes := []*DiffEntry{changed}
+	if err := diffResolveRenames(&changes); err != nil || len(changes) != 1 || changes[0] != changed {
+		t.Fatalf("lost changed directory: %v, %v", changes, err)
+	}
+}

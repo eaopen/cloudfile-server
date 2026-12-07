@@ -15,6 +15,7 @@
 #define DIFF_STATUS_UNMERGED		'U'
 #define DIFF_STATUS_DIR_ADDED           'B'
 #define DIFF_STATUS_DIR_DELETED         'C'
+#define DIFF_STATUS_DIR_MODIFIED        'F' /* Protection diff only. */
 #define DIFF_STATUS_DIR_RENAMED         'E'
 
 enum {
@@ -64,6 +65,11 @@ int
 diff_commit_roots (const char *store_id, int version,
                    const char *root1, const char *root2, GList **results,
                    gboolean fold_dir_diff);
+
+int
+diff_commit_roots_for_protection (const char *store_id, int version,
+                                  const char *root1, const char *root2, GList **results,
+                                  gboolean fold_dir_diff, gboolean include_directories);
 
 int
 diff_merge (SeafCommit *merge, GList **results, gboolean fold_dir_diff);

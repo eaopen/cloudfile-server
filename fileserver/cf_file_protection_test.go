@@ -71,6 +71,8 @@ func TestFileProtectionExactAndParentDirectory(t *testing.T) {
 	}{
 		{"protected original", uploadGuardFixture{protectionExact: true}, "design/original.prt", errCFFileProtected},
 		{"parent rename or delete", uploadGuardFixture{protectionDescendant: true}, "design", errCFFileProtected},
+		{"protected grandparent", uploadGuardFixture{protectedDirectory: "/design"}, "design/sub/new", errCFFileProtected},
+		{"sibling with common prefix", uploadGuardFixture{protectedDirectory: "/design"}, "design2/new", nil},
 		{"other file", uploadGuardFixture{}, "design/work.prt", nil},
 		{"unavailable metadata", uploadGuardFixture{failGuard: true}, "design/original.prt", errCFProtectionUnavailable},
 	} {
@@ -83,8 +85,8 @@ func TestFileProtectionExactAndParentDirectory(t *testing.T) {
 					t.Fatalf("result=%v want=%v", err, tc.expected)
 				}
 			})
-			if len(f.queries) < 2 || len(f.queries) > 3 {
-				t.Fatalf("expected 1-2 scoped Protection SQL checks, got %d", len(f.queries))
+			if len(f.queries) < 2 || len(f.queries) > 5 {
+				t.Fatalf("expected bounded scoped Protection SQL checks, got %d", len(f.queries))
 			}
 			for _, query := range f.queries[1:] {
 				if !strings.Contains(query, "cf_file_protection") ||
@@ -108,5 +110,22 @@ func TestFileProtectionCopyAndEscapedDirectories(t *testing.T) {
 	})
 	if pattern := cfProtectionLikePattern("/A_100%/x!"); pattern != "/A!_100!%/x!!/%" {
 		t.Fatalf("LIKE wildcard escaping failed: %q", pattern)
+	}
+}
+
+func TestChangedDirectoryChecksItsOwnProtectionWithoutFreezingSiblings(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want error
+	}{
+		{"design", nil}, {"design/published", errCFFileProtected}, {"design/published/child", errCFFileProtected},
+	} {
+		f := &uploadGuardFixture{protectedDirectory: "/design/published", protectionDescendant: true}
+		withProtectionFixture(t, f, func(tx *sql.Tx) {
+			err := cfProtectionChanges(context.Background(), tx, "repo", []*diff.DiffEntry{{Status: diff.DiffStatusDirModified, Name: tc.path}})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s: got %v, want %v", tc.path, err, tc.want)
+			}
+		})
 	}
 }

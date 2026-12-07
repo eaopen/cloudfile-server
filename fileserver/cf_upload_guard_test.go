@@ -25,6 +25,7 @@ type uploadGuardFixture struct {
 	currentSchema           bool
 	queries                 []string
 	protectionExact         bool
+	protectedDirectory      string
 	protectionDescendant    bool
 }
 type uploadGuardDriver struct{}
@@ -100,14 +101,15 @@ func (c *uploadGuardConn) QueryContext(_ context.Context, query string, args []d
 		if len(args) < 2 || args[0].Value != "repo" {
 			return nil, errors.New("wrong protected repository")
 		}
-		if strings.Contains(query, "SELECT path,file_id") {
+		if strings.Contains(query, "SELECT path,CONCAT(entry_type,file_id)") {
 			rows.names = []string{"path", "file_id"}
 			for p, id := range c.fixture.protectedRows {
 				rows.values = append(rows.values, []driver.Value{p, id})
 			}
 			return rows, nil
 		}
-		if (strings.Contains(query, "path LIKE") && c.fixture.protectionDescendant) ||
+		if (strings.Contains(query, "entry_type='dir'") && args[2].Value == c.fixture.protectedDirectory) ||
+			(strings.Contains(query, "path LIKE") && c.fixture.protectionDescendant) ||
 			(strings.Contains(query, "path_hash") && c.fixture.protectionExact) {
 			rows.values = append(rows.values, []driver.Value{int64(1)})
 		}

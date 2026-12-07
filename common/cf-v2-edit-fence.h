@@ -21,7 +21,7 @@ int cf_v2_file_protection_policy(struct _SeafileSession *session, const char *re
 typedef struct _CfV2EditPrepared CfV2EditPrepared;
 CfV2EditPrepared *cf_v2_edit_prepare_unscoped_branch(
     struct _SeafileSession *session, const char *repo_id,
-    const char *old_commit_id, const char *new_commit_id);
+    const char *old_commit_id, const char *new_commit_id, const char *source, const char *target);
 void cf_v2_edit_prepared_free(CfV2EditPrepared *prepared);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(CfV2EditPrepared, cf_v2_edit_prepared_free)
 

@@ -191,14 +191,15 @@ func direntSame(dentA, dentB *fsmgr.SeafDirent) bool {
 const (
 	DiffTypeCommits = 'C' /* diff between two commits*/
 
-	DiffStatusAdded      = 'A'
-	DiffStatusDeleted    = 'D'
-	DiffStatusModified   = 'M'
-	DiffStatusRenamed    = 'R'
-	DiffStatusUnmerged   = 'U'
-	DiffStatusDirAdded   = 'B'
-	DiffStatusDirDeleted = 'C'
-	DiffStatusDirRenamed = 'E'
+	DiffStatusAdded       = 'A'
+	DiffStatusDeleted     = 'D'
+	DiffStatusModified    = 'M'
+	DiffStatusRenamed     = 'R'
+	DiffStatusUnmerged    = 'U'
+	DiffStatusDirAdded    = 'B'
+	DiffStatusDirDeleted  = 'C'
+	DiffStatusDirRenamed  = 'E'
+	DiffStatusDirModified = 'F' // Internal protection diff only.
 )
 
 type DiffEntry struct {
@@ -315,6 +316,16 @@ func DiffCommitRoots(storeID, p1Root, p2Root string, results *[]*DiffEntry, fold
 }
 
 func DiffCommits(commit1, commit2 *commitmgr.Commit, results *[]*DiffEntry, foldDirDiff bool) error {
+	return diffCommits(commit1, commit2, results, foldDirDiff, false)
+}
+
+// DiffProtectedCommits includes changes to an existing directory object even
+// when its children's names and content IDs still match.
+func DiffProtectedCommits(commit1, commit2 *commitmgr.Commit, results *[]*DiffEntry) error {
+	return diffCommits(commit1, commit2, results, false, true)
+}
+
+func diffCommits(commit1, commit2 *commitmgr.Commit, results *[]*DiffEntry, foldDirDiff, includeDirectories bool) error {
 	repo := repomgr.Get(commit1.RepoID)
 	if repo == nil {
 		err := fmt.Errorf("failed to get repo %s", commit1.RepoID)
@@ -326,6 +337,14 @@ func DiffCommits(commit1, commit2 *commitmgr.Commit, results *[]*DiffEntry, fold
 	opt.RepoID = repo.StoreID
 	opt.FileCB = twowayDiffFiles
 	opt.DirCB = twowayDiffDirs
+	if includeDirectories {
+		opt.DirCB = func(ctx context.Context, base string, entries []*fsmgr.SeafDirent, data interface{}, recurse *bool) error {
+			if entries[0] != nil && entries[1] != nil {
+				*results = append(*results, diffEntryNewFromDirent(DiffTypeCommits, DiffStatusDirModified, entries[1], base))
+			}
+			return twowayDiffDirs(ctx, base, entries, data, recurse)
+		}
+	}
 	opt.Data = diffData{foldDirDiff, results}
 
 	err := DiffTrees(len(roots), roots, opt)
@@ -474,7 +493,7 @@ func diffResolveRenames(des *[]*DiffEntry) error {
 			added = append(added, de)
 		}
 
-		if de.Status == DiffStatusModified {
+		if de.Status == DiffStatusModified || de.Status == DiffStatusDirModified {
 			results = append(results, de)
 		}
 	}

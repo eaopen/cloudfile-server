@@ -181,7 +181,7 @@ cf_v2_writer_capabilities(GError **error)
         return 0;
     gboolean db_error = FALSE;
     seaf_db_statement_exists(seaf->db,
-        "SELECT repo_id,path_hash,path,file_id,protected_by,protected_at "
+        "SELECT repo_id,path_hash,path,file_id,entry_type,protected_by,protected_at "
         "FROM cf_file_protection FORCE INDEX (PRIMARY,cf_file_protection_prefix) LIMIT 0",
         &db_error, 0);
     return (guard_available(seaf) > 0 ? 1 : 0) | (db_error ? 0 : 2);
@@ -199,6 +199,7 @@ struct _CfV2EditPrepared {
     int checkout, protection, origin_protection;
     char *origin;
     char *prefix;
+    gboolean root_changed;
     GHashTable *candidate_ids;
 };
 
@@ -236,20 +237,27 @@ virtual_protected_row(SeafDBRow *row, void *data)
         proof->invalid = TRUE;
         return FALSE;
     }
+    const char *kind = seaf_db_row_get_column_text(row, 2);
+    if (!kind || (strcmp(kind, "dir") && strcmp(kind, "file"))) {
+        proof->invalid = TRUE;
+        return FALSE;
+    }
     if (proof->final) {
         const char *candidate = g_hash_table_lookup(p->candidate_ids, path);
-        if (!candidate || !*candidate || strcmp(candidate, id)) {
+        g_autofree char *expected = g_strconcat(kind, id, NULL);
+        if (g_strcmp0(candidate, expected)) {
             proof->invalid = TRUE;
             return FALSE;
         }
     } else if (!g_hash_table_contains(p->candidate_ids, path)) {
         if (g_hash_table_size(p->candidate_ids) >= 8192) { proof->invalid = TRUE; return FALSE; }
         GError *error = NULL;
-        char *candidate = seaf_fs_manager_get_seafile_id_by_path(
+        g_autofree char *candidate = (!strcmp(kind, "dir") ? seaf_fs_manager_get_seafdir_id_by_path :
+                                                  seaf_fs_manager_get_seafile_id_by_path)(
             proof->session->fs_mgr, p->origin, proof->version, proof->root,
             path + strlen(p->prefix), &error);
         g_clear_error(&error);
-        g_hash_table_insert(p->candidate_ids, g_strdup(path), candidate ? candidate : g_strdup(""));
+        g_hash_table_insert(p->candidate_ids, g_strdup(path), candidate ? g_strconcat(kind, candidate, NULL) : g_strdup(""));
     }
     return TRUE;
 }
@@ -261,7 +269,7 @@ virtual_rows(SeafDBTrans *trans, VirtualProof *proof, const char *changed)
     CfV2EditPrepared *p = proof->prepared;
     char *path = g_strconcat(p->prefix, "/", changed[0] == '/' ? changed + 1 : changed, NULL);
     char *pattern = protection_prefix(path);
-    const char *query = "SELECT path,file_id FROM cf_file_protection "
+    const char *query = "SELECT path,file_id,entry_type FROM cf_file_protection "
         "WHERE repo_id=? AND (path=? OR path LIKE ? ESCAPE '!') LIMIT 8193";
     char *sql = g_strconcat(query, trans ? " FOR UPDATE" : "", NULL);
     proof->count = 0;
@@ -323,7 +331,7 @@ CfV2EditPrepared *
 cf_v2_edit_prepare_unscoped_branch(struct _SeafileSession *session,
                                    const char *repo_id,
                                    const char *old_commit_id,
-                                   const char *new_commit_id)
+                                   const char *new_commit_id, const char *source, const char *target)
 {
     if (!session || !repo_id || !old_commit_id || !new_commit_id)
         return NULL;
@@ -356,6 +364,14 @@ cf_v2_edit_prepare_unscoped_branch(struct _SeafileSession *session,
         return prepared;
     if (policy.checkout && guard_available(session) <= 0)
         goto fail;
+    if (source && target && !prepared->origin) {
+        unsigned char id[20] = {0};
+        DiffEntry *change = diff_entry_new(DIFF_TYPE_COMMITS, DIFF_STATUS_DIR_RENAMED,
+                                           id, source + 1);
+        change->new_name = g_strdup(target + 1);
+        prepared->changes = g_list_prepend(NULL, change);
+        return prepared;
+    }
     SeafRepo *repo = seaf_repo_manager_get_repo(session->repo_mgr, repo_id);
     if (!repo)
         goto fail;
@@ -364,16 +380,19 @@ cf_v2_edit_prepare_unscoped_branch(struct _SeafileSession *session,
     SeafCommit *new_commit = seaf_commit_manager_get_commit(
         session->commit_mgr, repo_id, repo->version, new_commit_id);
     int result = (old_commit && new_commit)
-        ? diff_commit_roots(repo->store_id, repo->version,
+        ? diff_commit_roots_for_protection(repo->store_id, repo->version,
                             old_commit->root_id, new_commit->root_id,
-                            &prepared->changes, FALSE)
+                            &prepared->changes, FALSE, policy.protection || prepared->origin_protection)
         : -1;
     if (result == 0 && prepared->origin_protection) {
+        prepared->root_changed = strcmp(old_commit->root_id, new_commit->root_id) != 0;
         VirtualProof proof = {prepared, session, new_commit->root_id, repo->version, FALSE, FALSE, 0};
         guint count = 0;
         for (GList *entry = prepared->changes; entry; entry = entry->next) {
             DiffEntry *delta = entry->data;
-            if (++count > 8192 || !delta || virtual_rows(NULL, &proof, delta->name) ||
+            if (++count > 8192 || !delta) { result = -1; break; }
+            if (delta->status == DIFF_STATUS_DIR_MODIFIED) continue;
+            if (virtual_rows(NULL, &proof, delta->name) ||
                 virtual_rows(NULL, &proof, delta->new_name)) { result = -1; break; }
         }
     }
@@ -415,7 +434,29 @@ protection_prefix(const char *path)
 }
 
 static int
-protection_changed_path(SeafDBTrans *trans, const char *repo_id, const char *changed)
+protected_directories(SeafDBTrans *trans, const char *repo_id, const char *path, gboolean include_self, GHashTable *checked)
+{
+    g_autofree char *parent = g_strdup(path);
+    char *slash;
+    if (!include_self && (slash = strrchr(parent, '/'))) *slash = 0;
+    while (*parent && strcmp(parent, "/")) {
+        if (g_hash_table_contains(checked, parent)) break;
+        g_autofree char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, parent, -1);
+        int n = seaf_db_trans_foreach_selected_row(trans,
+            "SELECT 1 FROM cf_file_protection WHERE repo_id=? AND path_hash=UNHEX(?) "
+            "AND path=? AND entry_type='dir' LIMIT 1 FOR UPDATE",
+            protection_found, NULL, 3, "string", repo_id, "string", hash, "string", parent);
+        if (n != 0) return n < 0 ? -1 : 1;
+        g_hash_table_add(checked, g_strdup(parent));
+        slash = strrchr(parent, '/');
+        if (!slash) break;
+        *slash = 0;
+    }
+    return 0;
+}
+
+static int
+protection_changed_path(SeafDBTrans *trans, const char *repo_id, const char *changed, GHashTable *checked)
 {
     if (!changed || !*changed)
         return 0;
@@ -431,9 +472,7 @@ protection_changed_path(SeafDBTrans *trans, const char *repo_id, const char *cha
         protection_found, NULL, 3,
         "string", repo_id, "string", hash, "string", path);
     g_free(hash);
-    /* 修改原因（2026-11-17）：命中与查询失败原先都返回 -1，调用方无法区分
-     * "文件已定版"和"SQL 不可用"，最终只能给用户一句 authority unavailable。
-     * 这里拆成 1=命中、-1=故障；判定仍然是同一批查询，不增加任何 I/O。 */
+    /* Preserve the distinction between a protected path and unavailable SQL. */
     if (n < 0) { g_free(path); return -1; }
     if (n > 0) { g_free(path); return 1; }
     char *prefix = protection_prefix(path);
@@ -442,6 +481,7 @@ protection_changed_path(SeafDBTrans *trans, const char *repo_id, const char *cha
         "WHERE repo_id=? AND path LIKE ? ESCAPE '!' LIMIT 1 FOR UPDATE",
         protection_found, NULL, 2, "string", repo_id, "string", prefix);
     g_free(prefix);
+    if (n == 0) n = protected_directories(trans, repo_id, path, FALSE, checked);
     g_free(path);
     if (n < 0) return -1;
     return n > 0 ? 1 : 0;
@@ -466,10 +506,23 @@ cf_v2_edit_check_unscoped_branch(SeafDBTrans *trans,
         (prepared->origin && (!read_repo_policy(session, trans, prepared->origin, &origin) ||
                               origin.protection != prepared->origin_protection)))
         return -1;
+    g_autoptr(GHashTable) checked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     if (prepared->origin_protection) {
+        if (prepared->root_changed) {
+            int hit = protected_directories(trans, prepared->origin, prepared->prefix, TRUE, checked);
+            if (hit != 0) return hit < 0 ? -1 : CF_V2_EDIT_DENIED_PROTECTED;
+        }
         VirtualProof proof = {(CfV2EditPrepared *)prepared, session, NULL, 0, TRUE, FALSE, 0};
         for (GList *entry = prepared->changes; entry; entry = entry->next) {
             DiffEntry *delta = entry->data;
+            const char *names[] = {delta->name, delta->new_name};
+            for (int i = 0; i < 2; ++i) {
+                if (!names[i] || !*names[i]) continue;
+                g_autofree char *path = g_build_filename(prepared->prefix, names[i], NULL);
+                int parent = protected_directories(trans, prepared->origin, path, delta->status == DIFF_STATUS_DIR_MODIFIED, checked);
+                if (parent != 0) return parent < 0 ? -1 : CF_V2_EDIT_DENIED_PROTECTED;
+            }
+            if (delta->status == DIFF_STATUS_DIR_MODIFIED) continue;
             int hit = virtual_rows(trans, &proof, delta->name);
             int renamed = virtual_rows(trans, &proof, delta->new_name);
             if (hit < 0 || renamed < 0) return -1;
@@ -480,13 +533,20 @@ cf_v2_edit_check_unscoped_branch(SeafDBTrans *trans,
     if (seaf_db_type(session->db) != SEAF_DB_TYPE_MYSQL)
         return -1;
     if (policy.protection) {
+        g_hash_table_remove_all(checked);
         guint count = 0;
         for (GList *entry = prepared->changes; entry; entry = entry->next) {
             if (++count > 8192) return -1;
             DiffEntry *delta = entry->data;
             if (!delta) return -1;
-            int hit = protection_changed_path(trans, repo_id, delta->name);
-            int renamed = protection_changed_path(trans, repo_id, delta->new_name);
+            if (delta->status == DIFF_STATUS_DIR_MODIFIED) {
+                g_autofree char *dir = g_build_filename("/", delta->name, NULL);
+                int hit = protected_directories(trans, repo_id, dir, TRUE, checked);
+                if (hit != 0) return hit < 0 ? -1 : CF_V2_EDIT_DENIED_PROTECTED;
+                continue;
+            }
+            int hit = protection_changed_path(trans, repo_id, delta->name, checked);
+            int renamed = protection_changed_path(trans, repo_id, delta->new_name, checked);
             /* 修改原因（2026-11-17）：故障优先归为不可验证，不能被误报成
              * "文件已定版"；只有真正命中保护行才回传专用原因码。 */
             if (hit < 0 || renamed < 0) return -1;
@@ -507,6 +567,7 @@ cf_v2_edit_check_unscoped_branch(SeafDBTrans *trans,
     rc = 0;
     for (GList *entry = prepared->changes; entry && rc == 0; entry = entry->next) {
         DiffEntry *delta = entry->data;
+        if (delta->status == DIFF_STATUS_DIR_MODIFIED) continue;
         for (guint i = 0; i < guards.paths->len; ++i) {
             const char *path = g_ptr_array_index(guards.paths, i);
             if (path_touches(delta->name, path) || path_touches(delta->new_name, path)) {

@@ -194,6 +194,22 @@ port=8082
             with patch('cloudfile_ext.v2.acl_http.Authority',side_effect=authority),patch('cloudfile_ext.v2.acl_http.JWT_PRIVATE_KEY',key):
                 server=ThreadingHTTPServer(('127.0.0.1',8000),Handler)
                 threading.Thread(target=server.serve_forever,daemon=True).start()
+                # A rule belonging to the member travels with its directory even
+                # when the owner performs the operation. Leave the fixture intact.
+                seafile_api.rename_file(repo, '/', 'shared', 'renamed', owner)
+                rows = store.library(repo)
+                assert any(r.path == '/renamed' and r.external_id == 'member-uid' for r in rows)
+                assert not any(r.path == '/shared' for r in rows)
+                seafile_api.move_file(repo, '/', json.dumps(['renamed']), repo, '/sibling',
+                                      json.dumps(['inner']), 0, owner, 0, synchronous=1)
+                assert any(r.path == '/sibling/inner' for r in store.library(repo))
+                seafile_api.move_file(repo, '/sibling', json.dumps(['inner']), repo, '/',
+                                      json.dumps(['shared']), 0, owner, 0, synchronous=1)
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT revision FROM cf_dir_acl WHERE repo_id=%s AND path=%s",
+                                   [repo, '/shared'])
+                    revision = cursor.fetchone()[0]
+                checks.append('Directory rename and same-library moves relocate explicit ACL rows')
                 content=b'Current directory ACL byte proof\n'*2048
                 def upload(name,body=content):
                     token=seafile_api.get_fileserver_access_token(repo,json.dumps({'parent_dir':'/shared'}),'upload',member,False)
