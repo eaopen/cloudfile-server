@@ -459,7 +459,7 @@ test_and_update_branch (SeafBranchManager *mgr,
                                             gboolean check_gc,
                                             const char *last_gc_id,
                                             const char *origin_repo_id,
-                                            gboolean *gc_conflict)
+                                            gboolean *gc_conflict, const SeafDirectoryMove *move)
 {
     SeafDBTrans *trans;
     char *sql;
@@ -478,6 +478,10 @@ test_and_update_branch (SeafBranchManager *mgr,
     if (cf_v2_acl_proof(NULL, mgr->seaf, branch->repo_id,
                         acl_before, &acl_protected) < 0)
         return SEAF_BRANCH_UPDATE_ACL_DENIED;
+    if (move && (strcmp(branch->name, "master") ||
+                 !cf_v2_acl_verify_move(mgr->seaf, branch->repo_id, old_commit_id,
+                                        branch->commit_id, move->source, move->target)))
+        return SEAF_BRANCH_UPDATE_ACL_DENIED;
     if (acl_protected) {
         char *actor = NULL;
         SeafRepo *acl_repo = seaf_repo_manager_get_repo(mgr->seaf->repo_mgr,
@@ -492,7 +496,10 @@ test_and_update_branch (SeafBranchManager *mgr,
             }
             seaf_repo_unref(acl_repo);
         }
-        int allowed = cf_v2_acl_preflight_scoped(mgr->seaf, branch->repo_id,
+        int allowed = move ? cf_v2_acl_authorize_move(mgr->seaf, branch->repo_id, actor,
+                                                      move->source, move->target) : 1;
+        if (allowed == 1)
+            allowed = cf_v2_acl_preflight_scoped(mgr->seaf, branch->repo_id,
                                                   old_commit_id, branch->commit_id,
                                                   actor ? actor : "");
         g_free(actor);
@@ -504,7 +511,8 @@ test_and_update_branch (SeafBranchManager *mgr,
      * Guard's final fence only locks/checks current rows under Branch. */
     g_autoptr(CfV2EditPrepared) guard_changes =
         cf_v2_edit_prepare_unscoped_branch(mgr->seaf, branch->repo_id,
-                                            old_commit_id, branch->commit_id);
+                                            old_commit_id, branch->commit_id,
+                                            move ? move->source : NULL, move ? move->target : NULL);
     if (!guard_changes)
         return SEAF_BRANCH_UPDATE_ACL_DENIED;
 
@@ -611,6 +619,13 @@ test_and_update_branch (SeafBranchManager *mgr,
             : SEAF_BRANCH_UPDATE_ACL_DENIED;
     }
 
+    if (move && acl_protected &&
+        cf_v2_acl_relocate(trans, branch->repo_id, move->source, move->target) < 0) {
+        seaf_db_rollback(trans);
+        seaf_db_trans_close(trans);
+        return SEAF_BRANCH_UPDATE_ACL_DENIED;
+    }
+
     sql = "UPDATE Branch SET commit_id = ? "
         "WHERE name = ? AND repo_id = ?";
     if (seaf_db_trans_query (trans, sql, 3, "string", branch->commit_id,
@@ -642,7 +657,16 @@ seaf_branch_manager_test_and_update_branch (SeafBranchManager *mgr, SeafBranch *
     const char *origin_repo_id, gboolean *gc_conflict)
 {
     return test_and_update_branch (mgr, branch, old_commit_id, check_gc, last_gc_id,
-                                   origin_repo_id, gc_conflict);
+                                   origin_repo_id, gc_conflict, NULL);
+}
+
+int
+seaf_branch_manager_publish_move (SeafBranchManager *mgr, SeafBranch *branch,
+    const char *old_commit_id, gboolean check_gc, const char *last_gc_id,
+    const char *origin_repo_id, gboolean *gc_conflict, const SeafDirectoryMove *move)
+{
+    return test_and_update_branch(mgr, branch, old_commit_id, check_gc, last_gc_id,
+                                  origin_repo_id, gc_conflict, move);
 }
 
 

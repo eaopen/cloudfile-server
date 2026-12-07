@@ -331,7 +331,7 @@ CfV2EditPrepared *
 cf_v2_edit_prepare_unscoped_branch(struct _SeafileSession *session,
                                    const char *repo_id,
                                    const char *old_commit_id,
-                                   const char *new_commit_id)
+                                   const char *new_commit_id, const char *source, const char *target)
 {
     if (!session || !repo_id || !old_commit_id || !new_commit_id)
         return NULL;
@@ -364,6 +364,14 @@ cf_v2_edit_prepare_unscoped_branch(struct _SeafileSession *session,
         return prepared;
     if (policy.checkout && guard_available(session) <= 0)
         goto fail;
+    if (source && target && !prepared->origin) {
+        unsigned char id[20] = {0};
+        DiffEntry *change = diff_entry_new(DIFF_TYPE_COMMITS, DIFF_STATUS_DIR_RENAMED,
+                                           id, source + 1);
+        change->new_name = g_strdup(target + 1);
+        prepared->changes = g_list_prepend(NULL, change);
+        return prepared;
+    }
     SeafRepo *repo = seaf_repo_manager_get_repo(session->repo_mgr, repo_id);
     if (!repo)
         goto fail;

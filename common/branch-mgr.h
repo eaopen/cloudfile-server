@@ -65,6 +65,15 @@ seaf_branch_manager_update_branch (SeafBranchManager *mgr,
  * Atomically test whether the current head commit id on @branch
  * is the same as @old_commit_id and update branch in db.
  */
+typedef struct {
+    const char *source;
+    const char *target;
+} SeafDirectoryMove;
+
+int seaf_branch_manager_publish_move (SeafBranchManager *mgr, SeafBranch *branch,
+    const char *old_commit_id, gboolean check_gc, const char *last_gc_id,
+    const char *origin_repo_id, gboolean *gc_conflict, const SeafDirectoryMove *move);
+
 int
 seaf_branch_manager_test_and_update_branch (SeafBranchManager *mgr,
                                             SeafBranch *branch,
