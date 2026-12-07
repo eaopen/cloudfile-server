@@ -34,7 +34,8 @@ int cf_v2_acl_preflight_scoped(struct _SeafileSession *session,
                               const char *repo_id, const char *old_id,
                               const char *new_id, const char *actor);
 gboolean cf_v2_acl_verify_move(struct _SeafileSession *session, const char *repo_id,
-    const char *old_id, const char *new_id, const char *source, const char *target);
+    const char *old_id, const char *new_id, const char *source, const char *target,
+    const char *base_commit, const char *rename_root);
 int cf_v2_acl_authorize_move(struct _SeafileSession *session, const char *repo_id,
     const char *actor, const char *source, const char *target);
 int cf_v2_acl_relocate(SeafDBTrans *trans, const char *repo_id,

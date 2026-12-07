@@ -68,6 +68,8 @@ seaf_branch_manager_update_branch (SeafBranchManager *mgr,
 typedef struct {
     const char *source;
     const char *target;
+    const char *rename_root; /* Only the root produced by do_rename_file. */
+    const char *base_commit;
 } SeafDirectoryMove;
 
 int seaf_branch_manager_publish_move (SeafBranchManager *mgr, SeafBranch *branch,

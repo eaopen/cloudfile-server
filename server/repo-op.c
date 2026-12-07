@@ -3573,7 +3573,7 @@ move_file_same_repo (const char *repo_id,
         snprintf(buf, SEAF_PATH_MAX, "Moved \"%s\"", src_dents[0]->name);
     }
 
-    SeafDirectoryMove move = {source, target};
+    SeafDirectoryMove move = {.source = source, .target = target};
     if (gen_new_commit_guarded (repo_id, head_commit, root_id, user, buf, new_commit_id,
                                 TRUE, TRUE, gc_id, error, directory_move ? &move : NULL) < 0)
         ret = -1;
@@ -4694,7 +4694,10 @@ seaf_repo_manager_rename_file (SeafRepoManager *mgr,
         source = g_build_filename("/", canon_path, oldname, NULL);
         target = g_build_filename("/", canon_path, newname, NULL);
     }
-    SeafDirectoryMove move = {source, target};
+    SeafDirectoryMove move = {
+        .source = source, .target = target,
+        .rename_root = root_id, .base_commit = head_commit->commit_id
+    };
     if (gen_new_commit_guarded (repo_id, head_commit, root_id, user, buf, cf_commit_id,
                                 TRUE, TRUE, gc_id, error, directory_move ? &move : NULL) < 0) {
         ret = -1;

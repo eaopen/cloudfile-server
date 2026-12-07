@@ -544,7 +544,8 @@ done:
 gboolean
 cf_v2_acl_verify_move(struct _SeafileSession *session, const char *repo_id,
                       const char *old_id, const char *new_id,
-                      const char *source, const char *target)
+                      const char *source, const char *target,
+                      const char *base_commit, const char *rename_root)
 {
     if (!canonical(source) || !canonical(target) ||
         !strcmp(source, "/") || !strcmp(target, "/") || !strcmp(source, target))
@@ -555,7 +556,13 @@ cf_v2_acl_verify_move(struct _SeafileSession *session, const char *repo_id,
     SeafCommit *next = seaf_commit_manager_get_commit(session->commit_mgr, repo_id, repo->version, new_id);
     GList *changes = NULL;
     gboolean verified = FALSE;
-    if (!repo->virtual_info && old && next &&
+    /* Local rename reconstructed only the parent entry. A concurrent merge
+     * changes the commit pair and must prove its actual delta below. */
+    if (!repo->virtual_info && old && next && base_commit && rename_root &&
+        !g_strcmp0(old_id, base_commit) && !g_strcmp0(next->parent_id, base_commit) &&
+        !next->second_parent_id && !strcmp(next->root_id, rename_root)) {
+        verified = TRUE;
+    } else if (!repo->virtual_info && old && next &&
         diff_commit_roots(repo->store_id, repo->version, old->root_id, next->root_id,
                           &changes, TRUE) == 0 && changes && !changes->next) {
         DiffEntry *delta = changes->data;

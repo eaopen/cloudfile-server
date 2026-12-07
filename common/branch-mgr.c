@@ -480,7 +480,8 @@ test_and_update_branch (SeafBranchManager *mgr,
         return SEAF_BRANCH_UPDATE_ACL_DENIED;
     if (move && (strcmp(branch->name, "master") ||
                  !cf_v2_acl_verify_move(mgr->seaf, branch->repo_id, old_commit_id,
-                                        branch->commit_id, move->source, move->target)))
+                                        branch->commit_id, move->source, move->target,
+                                        move->base_commit, move->rename_root)))
         return SEAF_BRANCH_UPDATE_ACL_DENIED;
     if (acl_protected) {
         char *actor = NULL;
